@@ -58,10 +58,10 @@ graph TD
   3. <b>同意后按单放行与越界硬阻断</b>：用户点击确认后，`pendingGrants` 激活为 `approvedGrants`；后续写盘工具与非只读终端命令若指向 `lockedWorkspaceRoots` 内或命中 `approvedGrants.externalPathPrefixes` 则直接放行，若指向未申请的工作区外路径则立即返回 `{"decision": "deny"}` 硬阻断并要求补充申请。
 - <b>单回合授权生命周期（Turn-Scoped Approval Lifecycle）</b>：针对同一任务回合内的多步写盘、代码构建及 `call_mcp_tool` 浏览器自动化等连续操作，一旦通过 `ask_question` 或显式指令授权，当前回合内已申请范围内的受控工具调用均连续放行；当智能体主动结束回合（触发 `Stop` 钩子：`terminationReason === "NO_TOOL_CALL" && fullyIdle === true`）或收到新一条人类非授权指令（`USER_INPUT`）时，门禁立即归零 `approved = false` 并清空 `pendingGrants` 与 `approvedGrants`（保留会话固化的 `lockedWorkspaceRoots`），杜绝跨回合无感知越权修改。
 - <b>同回合正文防藏匿与防漏调 `ask_question` 确认弹窗唤醒守卫（Stop Hook Missing-Ask Guard）</b>：`syncTranscriptState` 通过 `hasAskInTurn`、`requestedAccessInTurn`、`hasPlanProposalInTurn`、`deniedGateInTurn` 与 `hasPlanOrAccessProposalInText`（结合 `hasExternalReadPathInArgs` 标记出方案前的跨区读取与工具调用）实时审计单回合弹窗状态；若主智能体在本回合未通过授权、已在正文提出修改方案并存在前置工具或路径访问，却未调用 `ask_question` 弹窗就试图结束回合（`NO_TOOL_CALL && fullyIdle === true`），`handleStop` 拦截并返回 `{"decision": "continue"}`（单轮限唤醒 1 次 `missingAskWakeupCount < 1`），强制唤醒智能体补调纯点击式 `ask_question` 确认弹窗。
-- <b>后台终端防卡死本地日志尾监控（Stop Hook Log-Tail Stagnation Watchdog）</b>：当智能体调用非守护后台命令（`run_command` 转为后台任务 `task-XXXX`）并停止调用工具等待通知时，宿主触发 `Stop` 钩子且载荷为 `terminationReason === "NO_TOOL_CALL" && fullyIdle === false`。此时若后台命令衍生了未断开 `stdout/stderr` 管道句柄的子进程（如重启 Sidecar 服务后紧跟 `Invoke-RestMethod` 验证），PowerShell 主进程不会退出，导致宿主永远等不到进程结束事件而无限挂在 `1 task running`。`guard.cjs stop` 在 Node.js 本地以 0 Token 开销轮询监控 `.system_generated/tasks/task-XXXX.log` 的字节增长状态：
-  1. <b>持续输出期零打扰</b>：只要日志文件字节数（`stat.size`）持续增长，立即刷新 `lastGrowthAt` 时间戳，绝不唤醒 AI 或打断正常的长耗时编译/下载任务；若期间任务正常结束写入 `transcript.jsonl`，立即返回 `{"decision": "allow"}`。
-  2. <b>日志尾静默智能判定</b>：当日志尾停止增长时，若尾部已出现服务就绪、JSON 响应闭合或交互式输入提示特征，静默满 `4s` 即判定挂起；普通输出静默满 `10s` 或零输出死锁满 `15s` 亦判定挂起。
-  3. <b>带快照定向唤醒与免审批收割</b>：判定挂起后，`Stop` 钩子返回 `{"decision": "continue", "reason": "..."}` 并附带最新 500 字符日志尾快照，强制唤醒智能体调用已被列入免弹窗白名单的 `manage_task(Action: "kill" / "status" / "send_input")` 终止僵尸句柄并完成最终回复（每个任务最多唤醒 3 次防止死循环）。
+- <b>后台终端防卡死本地日志尾监控（Stop Hook Log-Tail Stagnation Watchdog）</b>：由 [lib/stop-handler.cjs](../lib/stop-handler.cjs) 接管实现。当智能体调用非守护后台命令（`run_command` 转为后台任务 `task-XXXX`）并停止调用工具等待通知时，宿主触发 `Stop` 钩子且载荷为 `terminationReason === "NO_TOOL_CALL" && fullyIdle === false`。此时若后台命令衍生了未断开 `stdout/stderr` 管道句柄的子进程（如重启 Sidecar 服务后紧跟 `Invoke-RestMethod` 验证），PowerShell 主进程不会退出，导致宿主永远等不到进程结束事件而无限挂在 `1 task running`。`guard.cjs stop`（`lib/stop-handler.cjs`）在 Node.js 本地以 0 Token 开销轮询监控 `.system_generated/tasks/task-XXXX.log` 的字节增长状态：
+  1. <b>持续输出期零打扰与健康长任务直通</b>：只要日志文件字节数（`stat.size`）持续增长且经 `isHeartbeatOnlyDelta` 校验包含实质性进展，立即刷新 `lastGrowthAt`、`lastMeaningfulGrowthAt` 与 `meaningfulGrowthCount`，绝不打断正常的长耗时编译、传输或下载任务；即使持续运行抵达 `maxWatchMs`（默认 `165s`）监听窗口上限，只要仍观测到近期实质推进（`meaningfulGrowthCount > 0` 且距上次实质推进未超过 `activeGraceMs`，默认 `20s`），也会直接静默返回 `{"decision": "allow"}` 将后续收敛交回宿主原生完成事件；若期间任务正常结束写入 `transcript.jsonl`，同样立即返回 `{"decision": "allow"}`。
+  2. <b>日志尾静默与假死兜底判定</b>：当日志尾停止增长时，若尾部已出现服务就绪、JSON 响应闭合或交互式输入提示特征，静默满 `4s` 即判定挂起；普通输出静默满 `10s` 或零输出死锁满 `15s` 亦判定挂起；纯点号/旋转符心跳空转满 `45s` 判定假死；抵达 `165s` 窗口上限但缺乏近期实质推进的任务则触发防长挂巡检提醒。
+  3. <b>带快照定向唤醒与免审批收割</b>：判定挂起或缺乏近期实质推进超时后，`Stop` 钩子返回 `{"decision": "continue", "reason": "..."}` 并附带最新 500 字符日志尾快照，强制唤醒智能体调用已被列入免弹窗白名单的 `manage_task(Action: "kill" / "status" / "send_input")` 终止僵尸句柄并完成最终回复（每个任务最多唤醒 3 次防止死循环）。
 - <b>中英文用户语言自适应识别（Auto Language Detection）</b>：门禁引擎实时从 `transcript.jsonl` 逆向扫描最新人类输入提取语言特征（中文匹配 `/[\u4e00-\u9fff]/`，英文匹配拉丁字母），无输入记录时回退操作系统区域配置。在 `PreInvocation` 注入、`PreToolUse` 拦截原因以及 `ask_question` 确认提示中自适应输出纯中文或纯英文文案，并适配中英双语动作按钮（单方案：「`(Recommended) 确认执行 / 暂不修改`」vs 「`(Recommended) Confirm & Execute / Cancel`」；多方案：「`(Recommended) 采用方案 A / 采用方案 B / 暂不修改`」vs 「`(Recommended) Option A / Option B / Cancel`」）。
 - <b>复杂度分级与卡片呈现策略</b>：简单任务（`≤ 3` 文件）免写 `implementation_plan.md`（不弹大卡片，直接正文解释 + `ask_question` 确认）；复杂任务（`> 3` 文件或多方案架构设计）放行写入 `implementation_plan.md` 工件，配合 `ask_question` 选项面板与回合结束自动挂载的 `Implementation Plan` 大卡片形成双层交互。
 
@@ -131,7 +131,9 @@ plan-guard/
 │   ├── ARCHITECTURE.md
 │   └── ARCHITECTURE.en.md
 ├── lib/
+│   ├── command-policy.cjs
 │   ├── read-only-audit.cjs
+│   ├── stop-handler.cjs
 │   ├── workspace-grants.cjs
 │   └── transcript-state.cjs
 └── guard.cjs
